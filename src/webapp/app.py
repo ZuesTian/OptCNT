@@ -9,16 +9,20 @@ import os
 import secrets
 import shutil
 import tempfile
+from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
+from threading import BoundedSemaphore
 from urllib.parse import quote
 from typing import Annotated, Dict, List, Literal, Optional
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from PIL import Image
+from pydantic import BaseModel, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from ..core.analyzer_core import CNTAnalyzer
@@ -40,7 +44,7 @@ from .serialization import (
     public_analysis_result,
     public_measurements,
 )
-from .sessions import AnalysisSession, SessionStore
+from .sessions import AnalysisSession, SessionCapacityError, SessionStore
 
 APP_VERSION = "2026.11.25"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -51,11 +55,12 @@ PREVIEW_JPEG_QUALITY = 82
 PREVIEW_MAX_EDGE = 1600
 PREVIEW_CACHE_CONTROL = "private, max-age=1800, immutable"
 ORIGINAL_PAYLOAD_CACHE_MAX_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_PIXELS = int(os.getenv("OPTCNT_MAX_IMAGE_PIXELS", "80000000"))
 
 
 class PointRequest(BaseModel):
-    x: float
-    y: float
+    x: float = Field(ge=0, allow_inf_nan=False)
+    y: float = Field(ge=0, allow_inf_nan=False)
 
 
 class ScaleRequest(BaseModel):
@@ -67,10 +72,10 @@ class ScaleRequest(BaseModel):
 
 class RoiRequest(BaseModel):
     name: Optional[str] = Field(default=None, max_length=80)
-    x: int
-    y: int
-    width: int
-    height: int
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    width: int = Field(ge=10)
+    height: int = Field(ge=10)
 
 
 class SuggestRequest(BaseModel):
@@ -104,6 +109,12 @@ class DetectionRequest(BaseModel):
     detection_profile: Literal["precision", "balanced", "recall"] = "balanced"
     split_mode: Literal["off", "conservative", "aggressive"] = "off"
     merge_distance_px: float = Field(default=0.0, ge=0, le=20)
+
+    @model_validator(mode="after")
+    def validate_length_range(self):
+        if self.max_length_um < self.min_length_um:
+            raise ValueError("最大长度不能小于最小长度")
+        return self
 
     def settings(self) -> DetectionSettings:
         return DetectionSettings(**self.model_dump())
@@ -176,6 +187,7 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
     session_store = SessionStore(
         ttl_seconds=int(os.getenv("OPTCNT_SESSION_TTL_SECONDS", "1800")),
         max_sessions=int(os.getenv("OPTCNT_MAX_SESSIONS", "24")),
+        max_session_pixels=int(os.getenv("OPTCNT_MAX_SESSION_PIXELS", "33554432")),
     )
     data_root = Path(os.getenv("OPTCNT_DATA_DIR", tempfile.gettempdir()))
     data_root.mkdir(parents=True, exist_ok=True)
@@ -199,6 +211,24 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
     )
     app.state.sessions = session_store
     app.state.jobs = job_store
+    image_slot = BoundedSemaphore(1)
+
+    @contextmanager
+    def image_processing():
+        if not image_slot.acquire(blocking=False):
+            raise HTTPException(503, "图像处理服务繁忙，请稍后重试", headers={"Retry-After": "3"})
+        try:
+            yield
+        finally:
+            image_slot.release()
+
+    async def require_image_slot():
+        with image_processing():
+            yield
+
+    @app.exception_handler(SessionCapacityError)
+    async def capacity_error(_request, exc: SessionCapacityError):
+        return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "30"})
 
     @app.on_event("startup")
     def configure_runtime() -> None:
@@ -233,6 +263,8 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
     def config() -> dict:
         return {
             "max_upload_mb": max_upload_bytes // (1024 * 1024),
+            "max_image_pixels": MAX_IMAGE_PIXELS,
+            "max_session_pixels": session_store.max_session_pixels,
             "max_batch_files_per_group": max_batch_files,
             "max_batch_total_mb": max_batch_total_bytes // (1024 * 1024),
             "session_ttl_seconds": session_store.ttl_seconds,
@@ -250,10 +282,10 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
             ],
         }
 
-    @app.post("/api/v1/sessions", status_code=201)
+    @app.post("/api/v1/sessions", status_code=201, dependencies=[Depends(require_image_slot)])
     async def create_session(file: Annotated[UploadFile, File(...)]) -> dict:
         payload = await _read_upload(file, max_upload_bytes)
-        image = await run_in_threadpool(_decode_image, payload)
+        image = await run_in_threadpool(_decode_image, payload, session_store)
         analyzer = CNTAnalyzer()
         await run_in_threadpool(analyzer.set_image, image)
         scale_result = await run_in_threadpool(
@@ -308,12 +340,17 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
                 "image_urls": _image_urls(session),
             }
 
-    @app.post("/api/v1/sessions/{session_id}/scale")
+    @app.post("/api/v1/sessions/{session_id}/scale", dependencies=[Depends(require_image_slot)])
     def apply_scale(session_id: str, request: ScaleRequest) -> dict:
         session = _get_session(session_store, session_id)
         with session.lock:
             selection = None
+            if (request.start is None) != (request.end is None):
+                raise HTTPException(422, "比例尺标线必须提供两个端点")
             if request.start is not None and request.end is not None:
+                height, width = session.analyzer.original_image.shape[:2]
+                if any(p.x > width or p.y > height for p in (request.start, request.end)):
+                    raise HTTPException(422, "比例尺标线超出图像范围")
                 selection = ((request.start.x, request.start.y), (request.end.x, request.end.y))
             session.analyzer.record_manual_scale(
                 request.pixels,
@@ -338,6 +375,9 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
             name = request.name or next(f"ROI_{i}" for i in range(1, len(names) + 2) if f"ROI_{i}" not in names)
             if any(item.name == name for item in session.analyzer.rois):
                 raise HTTPException(409, "ROI 名称已存在")
+            height, width = session.analyzer.original_image.shape[:2]
+            if request.x + request.width > width or request.y + request.height > height:
+                raise HTTPException(422, "ROI 超出图像范围，请重新框选")
             roi = make_roi(
                 session.analyzer,
                 name=name,
@@ -372,14 +412,14 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
                 "image_urls": _image_urls(session),
             }
 
-    @app.post("/api/v1/sessions/{session_id}/suggest")
+    @app.post("/api/v1/sessions/{session_id}/suggest", dependencies=[Depends(require_image_slot)])
     def suggest(session_id: str, request: SuggestRequest) -> dict:
         session = _get_session(session_store, session_id)
         with session.lock:
             roi = _find_roi(session, request.roi_name)
             return json_safe(session.analyzer.suggest_preprocess_params(roi, request.detection_profile))
 
-    @app.post("/api/v1/sessions/{session_id}/preprocess")
+    @app.post("/api/v1/sessions/{session_id}/preprocess", dependencies=[Depends(require_image_slot)])
     def preprocess(session_id: str, request: PreprocessRequest) -> dict:
         session = _get_session(session_store, session_id)
         with session.lock:
@@ -397,7 +437,7 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
                 "image_urls": _image_urls(session),
             }
 
-    @app.post("/api/v1/sessions/{session_id}/analyze")
+    @app.post("/api/v1/sessions/{session_id}/analyze", dependencies=[Depends(require_image_slot)])
     def analyze(session_id: str, request: AnalyzeRequest) -> dict:
         session = _get_session(session_store, session_id)
         with session.lock:
@@ -414,17 +454,14 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
             session.last_roi_name = request.roi_name
             response = public_analysis_result(result, include_measurements=False)
             response["image_urls"] = _image_urls(session)
-            response["export_urls"] = {
-                item: f"/api/v1/sessions/{session.id}/exports/{item}"
-                for item in ("json", "csv", "report", "overlay", "skeleton", "particles")
-            }
-            response["measurements_url"] = f"/api/v1/sessions/{session.id}/measurements"
+            response.update(_result_urls(session))
             return response
 
     @app.get("/api/v1/sessions/{session_id}/measurements")
-    def get_measurements(session_id: str) -> dict:
+    def get_measurements(session_id: str, v: Optional[int] = None) -> dict:
         session = _get_session(session_store, session_id)
         with session.lock:
+            _check_revision(session, v)
             result = _require_result(session)
             return public_measurements(result)
 
@@ -435,7 +472,7 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
             result = _require_result(session)
             response = public_analysis_result(result, include_measurements=False)
             response["image_urls"] = _image_urls(session)
-            response["measurements_url"] = f"/api/v1/sessions/{session.id}/measurements"
+            response.update(_result_urls(session))
             return response
 
     @app.get("/api/v1/sessions/{session_id}/images/{view}")
@@ -444,18 +481,28 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
         view: Literal["original", "enhanced", "binary", "skeleton-preview", "overlay", "skeleton", "particles"],
         v: Optional[int] = Query(default=None),
     ) -> Response:
-        del v
         session = _get_session(session_store, session_id)
         with session.lock:
-            return _preview_image_response(session, view)
+            if view != "original":
+                _check_revision(session, v)
+            if view in session.view_cache or (view == "original" and session.original_payload):
+                response = _preview_image_response(session, view)
+            else:
+                with image_processing():
+                    response = _preview_image_response(session, view)
+            if v is None and view != "original":
+                response.headers["Cache-Control"] = "no-store"
+            return response
 
     @app.get("/api/v1/sessions/{session_id}/exports/{kind}")
     def export_result(
         session_id: str,
         kind: Literal["json", "csv", "report", "overlay", "skeleton", "particles"],
+        v: Optional[int] = None,
     ) -> Response:
         session = _get_session(session_store, session_id)
         with session.lock:
+            _check_revision(session, v)
             result = _require_result(session)
             stem = Path(session.filename).stem or "optcnt"
             if kind == "json":
@@ -465,9 +512,10 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
             if kind == "report":
                 return _download(analysis_report_bytes(result), "text/plain; charset=utf-8", f"{stem}-OptCNT-report.txt")
             view = kind if kind in {"skeleton", "particles"} else "overlay"
-            return _image_response(_resolve_view(session, view), f"{stem}-OptCNT-{view}.png", download=True)
+            with image_processing():
+                return _image_response(_resolve_view(session, view), f"{stem}-OptCNT-{view}.png", download=True)
 
-    @app.post("/api/v1/comparisons", status_code=202)
+    @app.post("/api/v1/comparisons", status_code=202, dependencies=[Depends(require_image_slot)])
     async def create_comparison(
         base_files: Annotated[List[UploadFile], File(...)],
         experiment_files: Annotated[List[UploadFile], File(...)],
@@ -700,6 +748,22 @@ def _require_result(session: AnalysisSession) -> dict:
     return session.last_result
 
 
+def _check_revision(session: AnalysisSession, revision: Optional[int]) -> None:
+    if revision is not None and revision != session.view_revision:
+        raise HTTPException(409, "分析结果版本已变化，请刷新后重新获取")
+
+
+def _result_urls(session: AnalysisSession) -> dict:
+    base = f"/api/v1/sessions/{session.id}"
+    return {
+        "measurements_url": f"{base}/measurements?v={session.view_revision}",
+        "export_urls": {
+            kind: f"{base}/exports/{kind}?v={session.view_revision}"
+            for kind in ("json", "csv", "report", "overlay", "skeleton", "particles")
+        },
+    }
+
+
 def _clear_derived_state(session: AnalysisSession, *, clear_roi_measurements: bool = True) -> None:
     session.invalidate_views()
     analyzer = session.analyzer
@@ -725,12 +789,26 @@ async def _read_upload(upload: UploadFile, max_bytes: int) -> bytes:
     return content
 
 
-def _decode_image(payload: bytes) -> np.ndarray:
-    array = np.frombuffer(payload, dtype=np.uint8)
-    image = cv2.imdecode(array, cv2.IMREAD_COLOR)
+def _decode_image(payload: bytes, session_store: Optional[SessionStore] = None) -> np.ndarray:
+    # Check the header before OpenCV allocates the full colour array, including for batches.
+    invalid = "无法解码图像，请使用 PNG、JPEG、TIFF、BMP 或 WebP"
+    try:
+        with Image.open(BytesIO(payload), formats=("PNG", "JPEG", "TIFF", "BMP", "WEBP")) as header:
+            if header.width * header.height > MAX_IMAGE_PIXELS:
+                raise HTTPException(413, "图像像素总数过大")
+            if session_store is not None:
+                pixels = header.width * header.height
+                if pixels > session_store.max_session_pixels:
+                    raise HTTPException(413, "单张图像已超过全部会话的像素上限，请缩小图像")
+                session_store.check_capacity(pixels)
+        image = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(413, "图像像素总数过大") from exc
+    except (OSError, ValueError, SyntaxError, cv2.error) as exc:
+        raise HTTPException(415, invalid) from exc
     if image is None or not image.size:
-        raise HTTPException(415, "无法解码图像，请使用 PNG、JPEG、TIFF、BMP 或 WebP")
-    if image.shape[0] * image.shape[1] > 80_000_000:
+        raise HTTPException(415, invalid)
+    if image.shape[0] * image.shape[1] > MAX_IMAGE_PIXELS:
         raise HTTPException(413, "图像像素总数过大")
     return image
 

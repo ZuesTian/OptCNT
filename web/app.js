@@ -10,6 +10,7 @@ const state = {
   session: null,
   activeRoiName: null,
   currentView: "original",
+  viewBounds: null,
   result: null,
   suggestion: null,
   pendingScaleLine: null,
@@ -22,7 +23,7 @@ const state = {
   renderHeight: 0,
   viewSequence: 0,
   previewTimer: null,
-  requestSequence: 0,
+  viewerBusy: false,
   measurementSort: { key: "id", direction: 1 },
   compare: {
     baseFiles: [],
@@ -37,8 +38,7 @@ const els = {
   railStatusDot: $("#railStatusDot"),
   railStatusText: $("#railStatusText"),
   railVersion: $("#railVersion"),
-  currentSection: $("#currentSection"),
-  helpButton: $("#helpButton"),
+  chooseImage: $("#chooseImage"),
   singleDropZone: $("#imageViewport"),
   singleImageInput: $("#singleImageInput"),
   uploadLimitText: $("#uploadLimitText"),
@@ -195,12 +195,6 @@ const VIEW_LABELS = {
   particles: "颗粒候选标注",
 };
 
-const PAGE_LABELS = {
-  analyze: "单图工作台",
-  compare: "组间对比",
-  method: "方法与边界",
-};
-
 function formatNumber(value, digits = 2, fallback = "—") {
   const numeric = Number(value);
   return Number.isFinite(numeric) ? numeric.toFixed(digits) : fallback;
@@ -229,6 +223,9 @@ function escapeHtml(value) {
 }
 
 function showToast(message, type = "info", timeout = 4200) {
+  // Rapid calibration and preview actions must not cover the whole control panel.
+  for (const previous of els.toastRegion.querySelectorAll(".toast:not(.error)")) previous.remove();
+  if (els.toastRegion.childElementCount >= 2) els.toastRegion.firstElementChild.remove();
   const toast = document.createElement("div");
   toast.className = `toast ${type}`;
   toast.innerHTML = `<span>${type === "success" ? "✓" : type === "error" ? "!" : "i"}</span><p>${escapeHtml(message)}</p>`;
@@ -272,13 +269,17 @@ async function apiJson(url, options = {}) {
 }
 
 function switchPage(page) {
-  if (!PAGE_LABELS[page]) return;
   state.page = page;
   $$('[data-page-panel]').forEach((panel) => panel.classList.toggle("active", panel.dataset.pagePanel === page));
-  $$('[data-page]').forEach((button) => button.classList.toggle("active", button.dataset.page === page));
-  els.currentSection.textContent = PAGE_LABELS[page];
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  $$(".main-nav button").forEach((button) => {
+    const current = button.dataset.page === page;
+    button.classList.toggle("active", current);
+    if (current) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+  window.scrollTo({ top: 0 });
   if (page === "compare" && state.compare.result) window.setTimeout(renderComparisonCharts, 80);
+  if (page === "analyze" && state.session) fitImageToViewport(false);
   if (page === "analyze" && state.result) window.setTimeout(renderResultCharts, 80);
 }
 
@@ -288,7 +289,40 @@ function setSessionState(text, kind = "ready", detail = null) {
   if (detail) els.sessionExpiryText.textContent = detail;
 }
 
+const preprocessControls = [els.blurInput, els.blockInput, els.adaptiveCInput, els.bridgeInput, els.thresholdInvertInput];
+const detectionControls = [els.minLengthInput, els.maxLengthInput, els.minSlendernessInput, els.mergeDistanceInput, els.splitModeInput];
+const lockedParameters = new Set();
+
 function setViewerBusy(visible, title = "正在分析", detail = "请稍候") {
+  state.viewerBusy = visible;
+  if (visible) {
+    window.clearTimeout(state.previewTimer);
+    state.previewTimer = null;
+    // These fields also supply comparison defaults. Only unlock fields we locked.
+    for (const control of [...preprocessControls, ...detectionControls, els.detectionProfile]) {
+      if (!control.disabled) {
+        lockedParameters.add(control);
+        control.disabled = true;
+      }
+    }
+    if (state.drawMode) cancelDrawing();
+  } else {
+    for (const control of lockedParameters) control.disabled = false;
+    lockedParameters.clear();
+  }
+  els.roiList.inert = visible;
+  els.viewTabs.inert = visible;
+  const disabled = visible || !state.session;
+  for (const control of [
+    els.drawScaleButton, els.drawRoiButton, els.drawerDrawRoiButton, els.fitImageButton,
+    els.zoomOutButton, els.zoomInButton, els.applyScaleButton, els.useFullImageButton,
+    els.suggestParamsButton, els.previewButton, els.analyzeButton,
+    els.scaleUmInput, els.scalePixelsInput,
+  ]) control.disabled = disabled;
+  enableView("original", !disabled);
+  enableView("enhanced", !disabled);
+  els.replaceImageButton.disabled = visible;
+  els.chooseImage.disabled = visible;
   els.viewerBusy.classList.toggle("hidden", !visible);
   els.viewerBusyTitle.textContent = title;
   els.viewerBusyDetail.textContent = detail;
@@ -296,6 +330,7 @@ function setViewerBusy(visible, title = "正在分析", detail = "请稍候") {
 
 async function bootstrap() {
   bindEvents();
+  setViewerBusy(false);
   updateParameterOutputs();
   try {
     const [health, config] = await Promise.all([
@@ -305,9 +340,10 @@ async function bootstrap() {
     state.health = health;
     state.config = config;
     els.railStatusDot.className = "status-dot ready";
-    els.railStatusText.textContent = "完整分析引擎在线";
+    els.railStatusText.textContent = "分析引擎在线";
     els.railVersion.textContent = `CNTAnalyzer · ${health.version}`;
-    els.uploadLimitText.textContent = `PNG、JPEG、TIFF、BMP、WebP · 单张不超过 ${config.max_upload_mb} MB`;
+    const pixels = config.max_image_pixels ? `、${config.max_image_pixels.toLocaleString("zh-CN")} 像素` : "";
+    els.uploadLimitText.textContent = `PNG / JPEG / TIFF / BMP / WebP · 最大 ${config.max_upload_mb} MB${pixels}`;
     els.compareLimitText.textContent = `${config.max_batch_files_per_group} 张、整批不超过 ${config.max_batch_total_mb} MB`;
     if (state.session) {
       els.sessionExpiryText.textContent = `${Math.round(config.session_ttl_seconds / 60)} 分钟无操作后清理`;
@@ -323,13 +359,12 @@ async function bootstrap() {
 }
 
 async function uploadSingleImage(file) {
-  if (!file) return;
+  if (!file || state.viewerBusy) return;
   const maxBytes = (state.config?.max_upload_mb || 25) * 1024 * 1024;
   if (file.size > maxBytes) {
     showToast(`文件超过 ${state.config?.max_upload_mb || 25} MB 限制。`, "error");
     return;
   }
-  if (state.session) await deleteCurrentSession();
   els.resultsDashboard.classList.add("hidden");
   els.sessionFileName.textContent = file.name;
   els.sessionFileMeta.textContent = `${formatBytes(file.size)} · 正在上传`;
@@ -338,11 +373,13 @@ async function uploadSingleImage(file) {
   setViewerBusy(true, "正在建立完整分析会话", isLarge ? "大图上传与解码较慢，请稍候（比例尺检测 + 参数评估）" : "解码原图、检测比例尺并评估预处理参数");
 
   try {
+    if (state.session) await deleteCurrentSession();
     const form = new FormData();
     form.append("file", file, file.name);
     const response = await apiJson("/api/v1/sessions", { method: "POST", body: form, timeoutMs: 60000 });
     document.dispatchEvent(new Event("cnt-data-imported"));
     state.session = response;
+    state.viewBounds = null;
     state.activeRoiName = null;
     state.result = null;
     state.pendingScaleLine = null;
@@ -382,6 +419,7 @@ async function deleteCurrentSession() {
 function resetSingleWorkspace() {
   cancelDrawing();
   state.session = null;
+  state.viewBounds = null;
   state.activeRoiName = null;
   state.result = null;
   state.pendingScaleLine = null;
@@ -393,10 +431,17 @@ function resetSingleWorkspace() {
   els.analysisImage.removeAttribute("src");
   els.viewerEmpty.classList.remove("hidden");
   els.singleDropZone.classList.remove("dragging");
+  els.scaleStatusCard.className = "status-card";
+  els.scaleConfidenceBadge.textContent = "待载入";
+  els.scaleStatusTitle.textContent = "尚未检测比例尺";
+  els.scaleStatusDetail.textContent = "导入图像后显示换算关系";
+  els.scalePixelsInput.value = els.scalePixelsInput.defaultValue;
+  els.scaleUmInput.value = els.scaleUmInput.defaultValue;
+  els.zoomValue.textContent = "适应";
   els.sessionFileName.textContent = "未打开图像";
-  els.sessionFileMeta.textContent = "选择文件或直接拖放到画布";
+  els.sessionFileMeta.textContent = "单图上传到分析服务，仅保存在临时会话中";
   const ttlMinutes = Math.round((state.config?.session_ttl_seconds || 1800) / 60);
-  setSessionState("工具就绪", "ready", `打开图像后创建 ${ttlMinutes} 分钟临时会话`);
+  setSessionState("等待导入", "ready", `打开图像后创建 ${ttlMinutes} 分钟临时会话`);
   els.activeViewLabel.textContent = VIEW_LABELS.original;
   els.activeRoiLabel.textContent = "分析范围：全图";
   $$('[data-view]', els.viewTabs).forEach((button) => {
@@ -431,7 +476,7 @@ function applyScaleStatus(status) {
 }
 
 async function applyScale() {
-  if (!state.session) return;
+  if (!state.session || state.viewerBusy) return;
   const pixels = Number(els.scalePixelsInput.value);
   const micrometers = Number(els.scaleUmInput.value);
   if (!(pixels > 0) || !(micrometers > 0)) {
@@ -497,17 +542,15 @@ function renderRois(rois) {
 }
 
 function selectRoi(name) {
+  if (!state.session || state.viewerBusy) return;
   state.activeRoiName = name || null;
-  state.result = null;
-  els.resultsDashboard.classList.add("hidden");
-  disableDerivedViews();
   renderRois(state.session?.rois || []);
   switchDrawer("parameters");
-  requestSuggestion(false);
+  requestSuggestion();
 }
 
 async function createRoi(rect) {
-  if (!state.session) return;
+  if (!state.session || state.viewerBusy) return;
   setViewerBusy(true, "正在创建 ROI", "保存画布选择区域");
   try {
     const response = await apiJson(`/api/v1/sessions/${state.session.session_id}/rois`, {
@@ -516,19 +559,16 @@ async function createRoi(rect) {
 
         x: Math.round(rect.x),
         y: Math.round(rect.y),
-        width: Math.round(rect.width),
-        height: Math.round(rect.height),
+        width: Math.round(rect.x + rect.width) - Math.round(rect.x),
+        height: Math.round(rect.y + rect.height) - Math.round(rect.y),
       }),
     });
     state.session.image_urls = response.image_urls || state.session.image_urls;
     state.activeRoiName = response.roi.name;
-    state.result = null;
-    els.resultsDashboard.classList.add("hidden");
-    disableDerivedViews();
     renderRois(response.rois);
     switchDrawer("roi");
     showToast(`${response.roi.name} 已创建并设为当前分析范围。`, "success");
-    await requestSuggestion(false);
+    await refreshSuggestion();
   } catch (error) {
     showToast(`ROI 创建失败：${error.message}`, "error");
   } finally {
@@ -537,18 +577,21 @@ async function createRoi(rect) {
 }
 
 async function deleteRoi(name) {
-  if (!state.session) return;
+  if (!state.session || state.viewerBusy) return;
+  setViewerBusy(true, "正在删除 ROI", "更新分析范围");
   try {
     const response = await apiJson(`/api/v1/sessions/${state.session.session_id}/rois/${encodeURIComponent(name)}`, { method: "DELETE" });
     state.session.image_urls = response.image_urls || state.session.image_urls;
-    if (state.activeRoiName === name) state.activeRoiName = null;
+    const removedActive = state.activeRoiName === name;
+    if (removedActive) state.activeRoiName = null;
     renderRois(response.rois);
-    state.result = null;
-    els.resultsDashboard.classList.add("hidden");
-    disableDerivedViews();
+    if (removedActive) await refreshSuggestion();
+    else invalidateAnalysis();
     showToast(`${name} 已删除。`, "success");
   } catch (error) {
     showToast(`ROI 删除失败：${error.message}`, "error");
+  } finally {
+    setViewerBusy(false);
   }
 }
 
@@ -557,9 +600,18 @@ function updateActiveRoiLabel() {
   els.activeRoiLabel.textContent = roi ? `分析范围：${roi.name} · ${roi.width} × ${roi.height} px` : "分析范围：全图";
 }
 
-async function requestSuggestion(showBusy = true) {
-  if (!state.session) return;
-  if (showBusy) setViewerBusy(true, "正在分析图像特征", "评估噪点、对比度、边缘与前景比例");
+async function requestSuggestion() {
+  if (!state.session || state.viewerBusy) return;
+  setViewerBusy(true, "正在分析图像特征", "评估噪点、对比度、边缘与前景比例");
+  try {
+    await refreshSuggestion();
+  } finally {
+    setViewerBusy(false);
+  }
+}
+
+async function refreshSuggestion() {
+  invalidateAnalysis();
   try {
     const suggestion = await apiJson(`/api/v1/sessions/${state.session.session_id}/suggest`, {
       method: "POST",
@@ -572,8 +624,6 @@ async function requestSuggestion(showBusy = true) {
     showToast("已根据当前分析范围更新预处理参数。", "success");
   } catch (error) {
     showToast(`参数建议失败：${error.message}`, "error");
-  } finally {
-    if (showBusy) setViewerBusy(false);
   }
 }
 
@@ -592,7 +642,7 @@ function applySuggestion(suggestion, updateInputs) {
     Number.isFinite(Number(metrics.edge_density)) ? `边缘 ${Number(metrics.edge_density).toFixed(3)}` : null,
     Number.isFinite(Number(metrics.foreground_ratio)) ? `前景 ${(Number(metrics.foreground_ratio) * 100).toFixed(1)}%` : null,
   ].filter(Boolean).join(" · ");
-  els.suggestionCard.innerHTML = `<span>AI</span><p><strong>${escapeHtml(suggestion.reason_summary || "参数建议已生成")}</strong><small>${escapeHtml(detail || "已采用校准基线参数")}</small></p>`;
+  els.suggestionCard.innerHTML = `<span>建议</span><p><strong>${escapeHtml(suggestion.reason_summary || "参数建议已生成")}</strong><small>${escapeHtml(detail || "已采用校准基线参数")}</small></p>`;
 }
 
 function getPreprocessPayload(generateSkeleton = true) {
@@ -627,15 +677,18 @@ function validateParameters() {
 }
 
 async function runPreview({ skeleton = true, quiet = false } = {}) {
-  if (!state.session) return;
-  const sequence = ++state.requestSequence;
-  if (!quiet) setViewerBusy(true, skeleton ? "正在生成骨架预览" : "正在更新二值预览", skeleton ? "执行同源预处理与骨架化" : "快速重建二值分割");
+  if (!state.session || state.viewerBusy) return;
+  const body = JSON.stringify(getPreprocessPayload(skeleton));
+  setViewerBusy(true, skeleton ? "正在生成骨架预览" : "正在更新二值预览", skeleton ? "执行同源预处理与骨架化" : "快速重建二值分割");
   try {
     const response = await apiJson(`/api/v1/sessions/${state.session.session_id}/preprocess`, {
       method: "POST",
-      body: JSON.stringify(getPreprocessPayload(skeleton)),
+      body,
     });
-    if (sequence !== state.requestSequence) return;
+    if (body !== JSON.stringify(getPreprocessPayload(skeleton))) {
+      invalidateAnalysis();
+      return;
+    }
     state.session.image_urls = response.image_urls || state.session.image_urls;
     state.result = null;
     els.resultsDashboard.classList.add("hidden");
@@ -645,23 +698,38 @@ async function runPreview({ skeleton = true, quiet = false } = {}) {
     enableView("skeleton", false);
     enableView("particles", false);
     await loadView(skeleton ? "skeleton_preview" : "binary");
+    setSessionState("预览完成", "ready", "可调整参数或运行完整检测");
     if (!quiet) showToast(skeleton ? "骨架预览已生成，可确认后开始完整检测。" : "二值预览已更新。", "success");
   } catch (error) {
-    if (sequence === state.requestSequence) showToast(`预处理失败：${error.message}`, "error");
+    showToast(`预处理失败：${error.message}`, "error");
   } finally {
-    if (!quiet && sequence === state.requestSequence) setViewerBusy(false);
+    setViewerBusy(false);
   }
+}
+
+function invalidateAnalysis(preprocessingChanged = true) {
+  if (!state.session) return;
+  state.result = null;
+  els.resultsDashboard.classList.add("hidden");
+  if (preprocessingChanged) disableDerivedViews();
+  else disableResultViews();
+  if (["overlay", "skeleton", "particles"].includes(state.currentView) ||
+      (preprocessingChanged && ["binary", "skeleton_preview"].includes(state.currentView))) {
+    loadView("original");
+  }
+  setSessionState("待检测", "ready", "设置已更新，请重新检测");
 }
 
 function scheduleLivePreview() {
   updateParameterOutputs();
-  if (!state.session) return;
+  if (!state.session || state.viewerBusy) return;
+  invalidateAnalysis();
   window.clearTimeout(state.previewTimer);
   state.previewTimer = window.setTimeout(() => runPreview({ skeleton: false, quiet: true }), 650);
 }
 
 async function runFullAnalysis() {
-  if (!state.session) return;
+  if (!state.session || state.viewerBusy) return;
   let payload;
   try {
     payload = validateParameters();
@@ -669,13 +737,10 @@ async function runFullAnalysis() {
     showToast(error.message, "error");
     return;
   }
-  window.clearTimeout(state.previewTimer);
-  ++state.requestSequence;
   const largePixelCount = state.session && state.session.width * state.session.height > 6_000_000;
   setSessionState("正在完整检测", "checking", largePixelCount ? "大图分析较慢（超过 600 万像素），请耐心等待" : "执行骨架路径与空间统计");
   setViewerBusy(true, "正在完整检测 CNT", largePixelCount ? "高分辨率图像分析较慢，可能需要 30 秒以上，请勿重复点击" : "骨架路径、宽度、空间分布与团聚判定同步计算");
   try {
-    payload.preprocess.roi_name = state.activeRoiName;
     const result = await apiJson(`/api/v1/sessions/${state.session.session_id}/analyze`, {
       method: "POST",
       body: JSON.stringify({
@@ -685,6 +750,11 @@ async function runFullAnalysis() {
       }),
       timeoutMs: 180000,
     });
+    // A programmatic edit can still change a disabled field during a slow request.
+    if (JSON.stringify(payload) !== JSON.stringify(validateParameters())) {
+      invalidateAnalysis();
+      return;
+    }
     state.session.image_urls = result.image_urls || state.session.image_urls;
     state.result = result;
     enableView("binary", true);
@@ -692,11 +762,11 @@ async function runFullAnalysis() {
     enableView("overlay", true);
     enableView("skeleton", true);
     enableView("particles", true);
+    els.resultsDashboard.classList.remove("hidden");
     renderResults(result);
     setSessionState("分析完成", "ready", `${result.stats.count || 0} 个 CNT · 可继续调参复核`);
-    els.resultsDashboard.classList.remove("hidden");
     showToast(`完整检测完成，共测量 ${result.stats.count || 0} 个 CNT。`, "success");
-    loadView("skeleton").catch(() => {});
+    await loadView("skeleton");
   } catch (error) {
     setSessionState("分析失败", "error", error.message);
     showToast(`完整检测失败：${error.message}`, "error", 7000);
@@ -726,6 +796,10 @@ async function loadView(view, { fit = false } = {}) {
   if (!state.session) return;
   const url = state.session.image_urls?.[view];
   if (!url) return;
+  // Only the binary image is cropped. Every other preview spans the source
+  // image even when the server has downsampled the transferred JPEG.
+  const roi = view === "binary" && state.session.rois.find(item => item.name === state.activeRoiName);
+  const bounds = roi || { x: 0, y: 0, width: state.session.width, height: state.session.height };
   const previousView = state.currentView;
   const viewSequence = ++state.viewSequence;
   state.currentView = view;
@@ -738,6 +812,7 @@ async function loadView(view, { fit = false } = {}) {
     els.analysisImage.naturalWidth > 0 &&
     els.analysisImage.currentSrc === resolvedUrl
   ) {
+    state.viewBounds = bounds;
     els.viewerEmpty.classList.add("hidden");
     els.imageTransform.classList.add("ready");
     if (fit) state.zoom = 1;
@@ -773,6 +848,7 @@ async function loadView(view, { fit = false } = {}) {
     });
   }).then((applied) => {
     if (!applied || viewSequence !== state.viewSequence) return;
+    state.viewBounds = bounds;
     els.viewerEmpty.classList.add("hidden");
     els.imageTransform.classList.add("ready");
     if (fit) state.zoom = 1;
@@ -787,17 +863,18 @@ async function loadView(view, { fit = false } = {}) {
 }
 
 function fitImageToViewport(resetZoom = true) {
-  if (!els.analysisImage.naturalWidth || !els.analysisImage.naturalHeight) return;
+  if (!state.viewBounds || !els.analysisImage.naturalWidth || !els.analysisImage.naturalHeight) return;
+  const { width, height } = state.viewBounds;
   const availableWidth = Math.max(100, els.imageViewport.clientWidth - 30);
   const availableHeight = Math.max(100, els.imageViewport.clientHeight - 30);
   state.fitScale = Math.min(
-    availableWidth / els.analysisImage.naturalWidth,
-    availableHeight / els.analysisImage.naturalHeight,
+    availableWidth / width,
+    availableHeight / height,
     1,
   );
   if (resetZoom) state.zoom = 1;
-  state.renderWidth = Math.max(1, Math.round(els.analysisImage.naturalWidth * state.fitScale));
-  state.renderHeight = Math.max(1, Math.round(els.analysisImage.naturalHeight * state.fitScale));
+  state.renderWidth = Math.max(1, Math.round(width * state.fitScale));
+  state.renderHeight = Math.max(1, Math.round(height * state.fitScale));
   els.imageTransform.style.width = `${state.renderWidth}px`;
   els.imageTransform.style.height = `${state.renderHeight}px`;
   els.imageTransform.style.left = "50%";
@@ -833,29 +910,32 @@ function resizeInteractionCanvas() {
 
 function canvasPoint(event) {
   const rect = els.interactionCanvas.getBoundingClientRect();
+  const { x, y, width, height } = state.viewBounds;
   const nx = (event.clientX - rect.left) / rect.width;
   const ny = (event.clientY - rect.top) / rect.height;
   return {
-    x: Math.max(0, Math.min(els.analysisImage.naturalWidth, nx * els.analysisImage.naturalWidth)),
-    y: Math.max(0, Math.min(els.analysisImage.naturalHeight, ny * els.analysisImage.naturalHeight)),
+    x: x + Math.max(0, Math.min(1, nx)) * width,
+    y: y + Math.max(0, Math.min(1, ny)) * height,
   };
 }
 
 function originalToCanvas(point) {
+  const { x, y, width, height } = state.viewBounds;
   return {
-    x: point.x / els.analysisImage.naturalWidth * state.renderWidth,
-    y: point.y / els.analysisImage.naturalHeight * state.renderHeight,
+    x: (point.x - x) / width * state.renderWidth,
+    y: (point.y - y) / height * state.renderHeight,
   };
 }
 
 function startDrawing(mode) {
-  if (!state.session) return;
+  if (!state.session || state.viewerBusy) return;
   state.drawMode = mode;
   state.drawStart = null;
   state.drawCurrent = null;
   els.drawScaleButton.classList.toggle("active", mode === "scale");
   els.drawRoiButton.classList.toggle("active", mode === "roi");
   els.drawHint.classList.remove("hidden");
+  els.imageViewport.scrollIntoView({block: "nearest"});
   els.drawHintText.textContent = mode === "scale" ? "沿比例尺线段拖动" : "拖动绘制 ROI 矩形";
 }
 
@@ -871,7 +951,7 @@ function cancelDrawing() {
 
 function drawInteractionOverlay() {
   const canvas = els.interactionCanvas;
-  if (!canvas.width || !state.renderWidth) return;
+  if (!canvas.width || !state.renderWidth || !state.viewBounds) return;
   const ctx = canvas.getContext("2d");
   const ratio = Math.min(2, window.devicePixelRatio || 1);
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
@@ -945,7 +1025,7 @@ function drawScaleLine(ctx, start, end, provisional) {
 }
 
 function onCanvasPointerDown(event) {
-  if (!state.drawMode) return;
+  if (!state.drawMode || !state.viewBounds) return;
   els.interactionCanvas.setPointerCapture(event.pointerId);
   state.drawStart = canvasPoint(event);
   state.drawCurrent = state.drawStart;
@@ -998,7 +1078,8 @@ function renderResults(result) {
   els.uniformityScore.textContent = Math.round(score);
   els.uniformityRing.style.setProperty("--score-angle", `${Math.max(0, Math.min(100, score)) * 3.6}deg`);
   els.uniformityGrade.textContent = grade;
-  els.uniformityConfidence.textContent = `${uniformity.confidence || "样本自适应"}置信度 · 越高越均匀`;
+  const confidence = { high: "高", medium: "中", low: "低", very_low: "极低" };
+  els.uniformityConfidence.textContent = `置信度 ${confidence[uniformity.confidence] || uniformity.confidence || "—"} · 得分越高越均匀`;
   els.resultCount.textContent = core.total_count ?? stats.count ?? 0;
   els.resultDispersed.textContent = formatPercent(core.dispersed_ratio, 1);
   els.resultDispersedGrade.textContent = `评级 ${core.dispersed_ratio_grade || "—"}`;
@@ -1029,32 +1110,28 @@ function renderResults(result) {
   renderParticles(result.particle_measurements || []);
   renderSpatialStats(spatial);
   renderFramework(framework);
+  renderMeasurementTable();
   renderResultCharts();
   ensureMeasurementsLoaded();
 }
 
-let measurementsLoadPromise = null;
+let loadingMeasurementsFor = null;
 
 async function ensureMeasurementsLoaded() {
-  if (!state.result || state.result.measurements?.length) return;
-  const url = state.result.measurements_url;
-  if (!url) return;
-  if (measurementsLoadPromise) return measurementsLoadPromise;
-  measurementsLoadPromise = (async () => {
-    try {
-      const detail = await apiJson(url);
-      if (!state.result || !detail?.measurements) return;
-      state.result.measurements = detail.measurements;
-      renderMeasurementTable();
-      drawMorphologyChart();
-    } catch (error) {
-      // Non-blocking: summary stays rendered; the table falls back to its empty state.
-      if (window.__opcntDebug) console.warn("measurements lazy-load failed:", error.message);
-    } finally {
-      measurementsLoadPromise = null;
-    }
-  })();
-  return measurementsLoadPromise;
+  const result = state.result;
+  if (!result?.measurements_url || result.measurements?.length || loadingMeasurementsFor === result) return;
+  loadingMeasurementsFor = result;
+  try {
+    const detail = await apiJson(result.measurements_url);
+    if (state.result !== result || !detail?.measurements) return;
+    result.measurements = detail.measurements;
+    renderMeasurementTable();
+    renderResultCharts();
+  } catch (error) {
+    if (state.result === result) showToast("逐根数据读取失败，请重新打开逐 CNT 数据。", "error");
+  } finally {
+    if (loadingMeasurementsFor === result) loadingMeasurementsFor = null;
+  }
 }
 
 function renderParticles(particles) {
@@ -1182,7 +1259,7 @@ function renderResultCharts() {
 }
 
 function drawAxes(ctx, width, height, pad) {
-  ctx.strokeStyle = "#dfe7e4";
+  ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--line-strong");
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(pad.left, pad.top);
@@ -1197,7 +1274,7 @@ function drawLengthHistogram() {
     ? summaryLengths.map(Number).filter(Number.isFinite)
     : (state.result?.measurements || []).map((item) => Number(item.length_um)).filter(Number.isFinite);
   const { ctx, width, height } = prepareCanvas(els.lengthHistogram, 240);
-  const pad = { left: 38, right: 14, top: 18, bottom: 33 };
+  const pad = { left: 36, right: 28, top: 18, bottom: 48 };
   drawAxes(ctx, width, height, pad);
   if (!values.length) return drawEmptyChart(ctx, width, height, "无长度数据");
   const sorted = [...values].sort((a, b) => a - b);
@@ -1213,19 +1290,20 @@ function drawLengthHistogram() {
     const x = pad.left + index * slot + 2;
     const y = pad.top + plotHeight - barHeight;
     const gradient = ctx.createLinearGradient(0, y, 0, height - pad.bottom);
-    gradient.addColorStop(0, "#2f8778");
-    gradient.addColorStop(1, "#b9ded5");
+    gradient.addColorStop(0, "#3381ed");
+    gradient.addColorStop(1, "#90ceff");
     ctx.fillStyle = gradient;
     roundedRect(ctx, x, y, Math.max(2, slot - 4), barHeight, 3);
     ctx.fill();
   });
   ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted");
-  ctx.font = "8px Segoe UI";
+  ctx.font = "12px Segoe UI";
+  ctx.textAlign = "center";
   [0, .25, .5, .75, 1].forEach((fraction) => {
     const x = pad.left + plotWidth * fraction;
-    ctx.fillText(`${(cap * fraction).toFixed(cap > 100 ? 0 : 1)}`, x - 7, height - 12);
+    ctx.fillText(`${(cap * fraction).toFixed(cap > 100 ? 0 : 1)}`, x, height - 28);
   });
-  ctx.fillText("长度 (μm)", width - 66, height - 12);
+  ctx.fillText("长度 (μm)", width / 2, height - 8);
 }
 
 function drawDispersionChart() {
@@ -1233,12 +1311,12 @@ function drawDispersionChart() {
   const agglomerated = Number(state.result?.dispersed_stats?.agglomerated_count || 0);
   const total = Math.max(1, dispersed + agglomerated);
   const { ctx, width, height } = prepareCanvas(els.dispersionChart, 240);
-  const cx = width * .42;
+  const cx = (width - 124) / 2;
   const cy = height * .52;
-  const radius = Math.min(width, height) * .29;
+  const radius = Math.min(cx - 10, height * .31);
   const inner = radius * .63;
   let angle = -Math.PI / 2;
-  [[dispersed, "#2f8778"], [agglomerated, "#d75067"]].forEach(([value, color]) => {
+  [[dispersed, "#3381ed"], [agglomerated, "#d75067"]].forEach(([value, color]) => {
     const next = angle + value / total * Math.PI * 2;
     ctx.beginPath();
     ctx.arc(cx, cy, radius, angle, next);
@@ -1249,20 +1327,20 @@ function drawDispersionChart() {
     angle = next;
   });
   ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--ink");
-  ctx.font = "400 24px Georgia";
+  ctx.font = "600 20px Segoe UI";
   ctx.textAlign = "center";
   ctx.fillText(String(dispersed + agglomerated), cx, cy + 2);
   ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted");
-  ctx.font = "8px Segoe UI";
+  ctx.font = "12px Segoe UI";
   ctx.fillText("CNT", cx, cy + 18);
   ctx.textAlign = "left";
-  [["分散", dispersed, "#2f8778"], ["团聚", agglomerated, "#d75067"]].forEach(([label, value, color], index) => {
+  [["分散", dispersed, "#3381ed"], ["团聚", agglomerated, "#d75067"]].forEach(([label, value, color], index) => {
     const y = height * .42 + index * 42;
     ctx.fillStyle = color;
-    ctx.fillRect(width * .72, y, 8, 8);
+    ctx.fillRect(width - 124, y, 8, 8);
     ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted");
-    ctx.font = "8px Segoe UI";
-    ctx.fillText(`${label} ${value} · ${(value / total * 100).toFixed(1)}%`, width * .72 + 14, y + 8);
+    ctx.font = "12px Segoe UI";
+    ctx.fillText(`${label} ${value} · ${(value / total * 100).toFixed(1)}%`, width - 110, y + 8);
   });
 }
 
@@ -1276,7 +1354,7 @@ function drawMorphologyChart() {
   if (!points.length) return drawEmptyChart(ctx, width, height, "无宽度数据");
   const maxX = Math.max(...points.map((item) => item.x), 1) * 1.06;
   const maxY = Math.max(...points.map((item) => item.y), 1) * 1.12;
-  ctx.fillStyle = "rgba(47, 135, 120, .58)";
+  ctx.fillStyle = "rgba(51, 129, 237, .70)";
   points.forEach((point) => {
     const x = pad.left + point.x / maxX * (width - pad.left - pad.right);
     const y = height - pad.bottom - point.y / maxY * (height - pad.top - pad.bottom);
@@ -1285,7 +1363,7 @@ function drawMorphologyChart() {
     ctx.fill();
   });
   ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted");
-  ctx.font = "8px Segoe UI";
+  ctx.font = "12px Segoe UI";
   ctx.fillText("长度 (μm)", width - 64, height - 12);
   ctx.save();
   ctx.translate(12, pad.top + 52);
@@ -1317,7 +1395,7 @@ function drawHeatmap(canvas, rawGrid, mode = "count") {
     ctx.fillRect(startX + x * cellWidth, startY + y * cellHeight, cellWidth - 1, cellHeight - 1);
     if (rows <= 10 && cols <= 10) {
       ctx.fillStyle = t > .58 ? "white" : "#39504b";
-      ctx.font = "7px Segoe UI";
+      ctx.font = Math.min(12, Math.floor(cellWidth / 2.2)) + "px Segoe UI";
       ctx.textAlign = "center";
       ctx.fillText(mode === "ratio" ? value.toFixed(2) : value.toFixed(0), startX + (x + .5) * cellWidth, startY + (y + .55) * cellHeight);
     }
@@ -1327,7 +1405,7 @@ function drawHeatmap(canvas, rawGrid, mode = "count") {
 
 function drawEmptyChart(ctx, width, height, label) {
   ctx.fillStyle = "#8a9895";
-  ctx.font = "9px Segoe UI";
+  ctx.font = "12px Segoe UI";
   ctx.textAlign = "center";
   ctx.fillText(label, width / 2, height / 2);
   ctx.textAlign = "left";
@@ -1439,8 +1517,8 @@ async function pollComparison() {
       state.compare.result = snapshot.result;
       els.compareProgress.classList.add("hidden");
       els.startComparisonButton.disabled = false;
-      renderComparison(snapshot.result);
       els.compareDashboard.classList.remove("hidden");
+      renderComparison(snapshot.result);
       showToast("组间完整分析已完成。", "success");
       return;
     }
@@ -1464,7 +1542,7 @@ function renderComparison(result) {
   const scoreDelta = scoreExperiment - scoreBase;
   let title = "两组表现接近，建议结合逐图波动";
   if (scoreDelta > 5 && dispersedDelta > 0 && gridImprovement > 0) title = "实验组整体呈现更好的均匀性";
-  else if (scoreDelta < -5) title = "实验组整体均匀性低于 base 组";
+  else if (scoreDelta < -5) title = "实验组整体均匀性低于 基准组";
   else if (gridImprovement > 0 && dispersedDelta > 0) title = "实验组在分散与空间维度均有改善";
   const detail = `均匀性变化 ${signed(scoreDelta, 1)} 分；分散比例变化 ${signed(dispersedDelta * 100, 1)} 个百分点；网格 CV ${gridImprovement >= 0 ? "改善" : "升高"} ${Math.abs(gridImprovement).toFixed(3)}。`;
   els.compareVerdict.textContent = detail;
@@ -1493,6 +1571,7 @@ function signed(value, digits = 1) {
 }
 
 function formatP(value) {
+  if (value == null || value === "") return "N/A";
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return "N/A";
   if (numeric < .001) return "<0.001***";
@@ -1508,7 +1587,7 @@ function renderComparisonCharts() {
   const pad = { left: Math.min(118, width * .28), right: 20, top: 18, bottom: 18 };
   const plotWidth = width - pad.left - pad.right;
   const rowHeight = (height - pad.top - pad.bottom) / Math.max(metrics.length, 1);
-  ctx.font = "8px Segoe UI";
+  ctx.font = "12px Segoe UI";
   metrics.forEach((metric, index) => {
     const base = Math.abs(Number(metric.base?.mean || 0));
     const experiment = Math.abs(Number(metric.experiment?.mean || 0));
@@ -1517,12 +1596,12 @@ function renderComparisonCharts() {
     ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted");
     ctx.textAlign = "right";
     ctx.fillText(metric.label, pad.left - 10, y + rowHeight * .53);
-    ctx.fillStyle = "#edf2ef";
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--canvas-deep");
     roundedRect(ctx, pad.left, y + rowHeight * .20, plotWidth, rowHeight * .22, 4);
     ctx.fill();
     roundedRect(ctx, pad.left, y + rowHeight * .52, plotWidth, rowHeight * .22, 4);
     ctx.fill();
-    ctx.fillStyle = "#2f8778";
+    ctx.fillStyle = "#3381ed";
     roundedRect(ctx, pad.left, y + rowHeight * .20, plotWidth * base / max, rowHeight * .22, 4);
     ctx.fill();
     ctx.fillStyle = "#e7873b";
@@ -1534,7 +1613,7 @@ function renderComparisonCharts() {
 
 function bindEvents() {
   $$('[data-page]').forEach((button) => button.addEventListener("click", () => switchPage(button.dataset.page)));
-  els.helpButton.addEventListener("click", () => switchPage("method"));
+  els.chooseImage.addEventListener("click", () => els.singleImageInput.click());
   els.singleImageInput.addEventListener("change", () => uploadSingleImage(els.singleImageInput.files[0]));
   els.replaceImageButton.addEventListener("click", () => els.singleImageInput.click());
   ["dragenter", "dragover"].forEach((name) => els.singleDropZone.addEventListener(name, (event) => {
@@ -1615,25 +1694,33 @@ function bindEvents() {
   els.zoomInButton.addEventListener("click", () => setZoom(state.zoom * 1.2));
   els.applyScaleButton.addEventListener("click", applyScale);
   els.useFullImageButton.addEventListener("click", () => selectRoi(null));
-  els.suggestParamsButton.addEventListener("click", () => requestSuggestion(true));
-  els.detectionProfile.addEventListener("change", () => requestSuggestion(false));
+  els.suggestParamsButton.addEventListener("click", requestSuggestion);
+  els.detectionProfile.addEventListener("change", requestSuggestion);
 
-  [els.blurInput, els.blockInput, els.adaptiveCInput, els.bridgeInput, els.thresholdInvertInput].forEach((input) => input.addEventListener("input", scheduleLivePreview));
-  [els.minLengthInput, els.maxLengthInput, els.minSlendernessInput, els.mergeDistanceInput, els.splitModeInput].forEach((input) => input.addEventListener("change", () => {
-    state.result = null;
-    els.resultsDashboard.classList.add("hidden");
-    disableResultViews();
-  }));
+  preprocessControls.forEach((input) => input.addEventListener("input", scheduleLivePreview));
+  detectionControls.forEach((input) => input.addEventListener("input", () => invalidateAnalysis(false)));
   els.previewButton.addEventListener("click", () => runPreview({ skeleton: true }));
   els.analyzeButton.addEventListener("click", runFullAnalysis);
-  els.scrollToViewerButton.addEventListener("click", () => els.analysisStudio.scrollIntoView({ behavior: "smooth", block: "start" }));
+  els.scrollToViewerButton.addEventListener("click", () => els.analysisStudio.scrollIntoView({ block: "start" }));
   els.showParticleViewButton.addEventListener("click", async () => {
     await loadView("particles");
-    els.analysisStudio.scrollIntoView({ behavior: "smooth", block: "start" });
+    els.analysisStudio.scrollIntoView({ block: "start" });
   });
-  els.exportMenuButton.addEventListener("click", () => els.exportMenu.classList.toggle("hidden"));
+  function toggleExportMenu(open) {
+    els.exportMenu.classList.toggle("hidden", !open);
+    els.exportMenuButton.setAttribute("aria-expanded", String(open));
+  }
+  els.exportMenuButton.addEventListener("click", () => toggleExportMenu(els.exportMenu.classList.contains("hidden")));
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (state.drawMode) cancelDrawing();
+    if (!els.exportMenu.classList.contains("hidden")) {
+      toggleExportMenu(false);
+      els.exportMenuButton.focus();
+    }
+  });
   document.addEventListener("click", (event) => {
-    if (!event.target.closest(".export-menu")) els.exportMenu.classList.add("hidden");
+    if (!event.target.closest(".export-menu") || event.target.closest("[data-export]")) toggleExportMenu(false);
   });
   $$("[data-result-tab]").forEach((button) => button.addEventListener("click", () => {
     const tab = button.dataset.resultTab;
@@ -1651,8 +1738,22 @@ function bindEvents() {
     renderMeasurementTable();
   }));
 
-  els.baseFilesInput.addEventListener("change", () => updateFileGroup("base", els.baseFilesInput.files));
-  els.experimentFilesInput.addEventListener("change", () => updateFileGroup("experiment", els.experimentFilesInput.files));
+  for (const [group, input] of [["base", els.baseFilesInput], ["experiment", els.experimentFilesInput]]) {
+    input.addEventListener("change", () => updateFileGroup(group, input.files));
+    const card = input.closest(".group-drop-card");
+    card.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      card.classList.add("is-dragging");
+    });
+    card.addEventListener("dragleave", (event) => {
+      if (!card.contains(event.relatedTarget)) card.classList.remove("is-dragging");
+    });
+    card.addEventListener("drop", (event) => {
+      event.preventDefault();
+      card.classList.remove("is-dragging");
+      if (event.dataTransfer.files.length) updateFileGroup(group, event.dataTransfer.files);
+    });
+  }
   [els.compareScaleUm, els.compareScalePixels, els.compareCenterFraction, els.compareProfile, els.compareMinLength, els.compareMinSlenderness].forEach((input) => input.addEventListener("input", updateCompareSummary));
   els.startComparisonButton.addEventListener("click", startComparison);
 

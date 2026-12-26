@@ -14,6 +14,10 @@ from ..core.models import ROIRegion
 VIEW_CACHE_MAX_BYTES = 8 * 1024 * 1024
 
 
+class SessionCapacityError(Exception):
+    """A new image would exceed the live session budget."""
+
+
 @dataclass
 class AnalysisSession:
     id: str
@@ -58,11 +62,22 @@ class AnalysisSession:
 
 
 class SessionStore:
-    def __init__(self, *, ttl_seconds: int = 1800, max_sessions: int = 24):
+    def __init__(self, *, ttl_seconds: int = 1800, max_sessions: int = 24, max_session_pixels: int = 33_554_432):
         self.ttl_seconds = max(60, int(ttl_seconds))
         self.max_sessions = max(1, int(max_sessions))
+        self.max_session_pixels = max(1, int(max_session_pixels))
         self._sessions: Dict[str, AnalysisSession] = {}
         self._lock = threading.RLock()
+
+    def _active_pixels(self) -> int:
+        return sum(item.analyzer.original_image.shape[0] * item.analyzer.original_image.shape[1]
+                   for item in self._sessions.values())
+
+    def check_capacity(self, pixels: int) -> None:
+        with self._lock:
+            self.cleanup()
+            if len(self._sessions) >= self.max_sessions or self._active_pixels() + pixels > self.max_session_pixels:
+                raise SessionCapacityError("当前会话容量已满，请释放闲置会话或稍后重试")
 
     def create(
         self,
@@ -73,10 +88,8 @@ class SessionStore:
         original_media_type: Optional[str] = None,
     ) -> AnalysisSession:
         with self._lock:
-            self.cleanup()
-            if len(self._sessions) >= self.max_sessions:
-                oldest = min(self._sessions.values(), key=lambda item: item.touched_at)
-                self._sessions.pop(oldest.id, None)
+            height, width = analyzer.original_image.shape[:2]
+            self.check_capacity(height * width)
             session = AnalysisSession(
                 uuid.uuid4().hex,
                 filename,
@@ -109,4 +122,10 @@ class SessionStore:
     def status(self) -> dict:
         with self._lock:
             self.cleanup()
-            return {"active_sessions": len(self._sessions), "max_sessions": self.max_sessions, "ttl_seconds": self.ttl_seconds}
+            return {
+                "active_sessions": len(self._sessions),
+                "max_sessions": self.max_sessions,
+                "active_session_pixels": self._active_pixels(),
+                "max_session_pixels": self.max_session_pixels,
+                "ttl_seconds": self.ttl_seconds,
+            }

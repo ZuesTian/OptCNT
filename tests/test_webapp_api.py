@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from urllib.parse import unquote
 
 import cv2
@@ -158,7 +160,7 @@ def test_session_supports_scale_roi_preprocess_and_exports(client: TestClient):
     assert measurements_response.status_code == 200, measurements_response.text
     assert len(measurements_response.json()["measurements"]) == result["measurement_count"]
 
-    particle_view = client.get(f"/api/v1/sessions/{session_id}/images/particles")
+    particle_view = client.get(result["image_urls"]["particles"])
     assert particle_view.status_code == 200, particle_view.text
     assert particle_view.headers["content-type"] == "image/jpeg"
     assert "immutable" in particle_view.headers["cache-control"]
@@ -168,6 +170,7 @@ def test_session_supports_scale_roi_preprocess_and_exports(client: TestClient):
     session = client.app.state.sessions.get(session_id)
     cached_particle_view = session.view_cache["particles"]
     repeated_view = client.get(f"/api/v1/sessions/{session_id}/images/particles")
+    assert repeated_view.headers["cache-control"] == "no-store"
     assert repeated_view.content == cached_particle_view
     assert session.view_cache["particles"] is cached_particle_view
 
@@ -178,6 +181,95 @@ def test_session_supports_scale_roi_preprocess_and_exports(client: TestClient):
         assert "中文图像" in unquote(export.headers["content-disposition"])
         if kind in {"overlay", "skeleton", "particles"}:
             assert export.headers["content-type"] == "image/png"
+
+    # A newer detection must never be served through links from an older result.
+    refreshed = client.post(f"/api/v1/sessions/{session_id}/analyze", json={"roi_name": "复核区"})
+    assert refreshed.status_code == 200
+    for url in (result["image_urls"]["particles"], result["measurements_url"], result["export_urls"]["csv"]):
+        assert client.get(url).status_code == 409
+    assert client.get(refreshed.json()["export_urls"]["csv"]).status_code == 200
+    assert client.get(result["image_urls"]["original"]).status_code == 200
+
+
+def test_invalid_parameters_fail_before_mutation_or_queueing(client: TestClient):
+    session_id, payload = _create_session(client)
+    base = f"/api/v1/sessions/{session_id}"
+    initial = client.get(base).json()
+    bad_range = {"detection": {"min_length_um": 21, "max_length_um": 20}}
+    assert client.post(f"{base}/analyze", json=bad_range).status_code == 422
+    assert client.post(f"{base}/rois", json={"x": initial["width"] - 1, "y": 0, "width": 12, "height": 12}).status_code == 422
+    assert client.post(f"{base}/scale", json={"pixels": 1, "micrometers": 1, "start": {"x": 1, "y": 1}}).status_code == 422
+    assert client.get(base).json() == initial
+    files = [(group, ("sample.jpg", payload, "image/jpeg")) for group in ("base_files", "experiment_files")]
+    response = client.post("/api/v1/comparisons", files=files, data={"settings": '{"detection":{"min_length_um":21,"max_length_um":20}}'})
+    assert response.status_code == 422
+
+
+def test_oversize_images_refused_before_decode(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    payload = _sample_jpeg()
+    monkeypatch.setattr("src.webapp.app.MAX_IMAGE_PIXELS", 1)
+    monkeypatch.setattr(cv2, "imdecode", lambda *_: pytest.fail("unexpected decode"))
+    file = ("sample.jpg", payload, "image/jpeg")
+    assert client.post("/api/v1/sessions", files={"file": file}).status_code == 413
+    files = [(group, file) for group in ("base_files", "experiment_files")]
+    assert client.post("/api/v1/comparisons", files=files).status_code == 413
+    assert client.post("/api/v1/sessions", files={"file": ("bad.jpg", b"bad", "image/jpeg")}).status_code == 415
+
+
+@pytest.mark.parametrize("limit", ["count", "pixels"])
+def test_session_capacity_never_evicts_a_live_image(tmp_path, monkeypatch, limit):
+    payload = _sample_jpeg()
+    h, w = cv2.imdecode(np.frombuffer(payload, np.uint8), cv2.IMREAD_COLOR).shape[:2]
+    monkeypatch.setenv("OPTCNT_MAX_SESSIONS", "1" if limit == "count" else "3")
+    monkeypatch.setenv("OPTCNT_MAX_SESSION_PIXELS", str(h * w * (2 if limit == "count" else 1)))
+    monkeypatch.setenv("OPTCNT_DATA_DIR", str(tmp_path))
+    client = TestClient(create_app(web_dir=tmp_path))
+    first, _ = _create_session(client)
+    assert client.get("/health").json()["active_session_pixels"] == h * w
+    with monkeypatch.context() as guard:
+        guard.setattr(cv2, "imdecode", lambda *_: pytest.fail("capacity must be checked before decode"))
+        response = client.post("/api/v1/sessions", files={"file": ("second.jpg", payload, "image/jpeg")})
+    assert response.status_code == 503 and int(response.headers["retry-after"]) > 0
+    assert client.get(f"/api/v1/sessions/{first}/images/original").content == payload
+    if limit == "count":
+        assert client.delete(f"/api/v1/sessions/{first}").status_code == 204
+    else:
+        client.app.state.sessions.get(first).touched_at = 0
+    assert client.get("/health").json()["active_session_pixels"] == 0
+    second, _ = _create_session(client)
+    assert second != first
+
+
+def test_heavy_operations_share_one_slot_without_blocking_reads(client, monkeypatch):
+    session_id, payload = _create_session(client)
+    url = f"/api/v1/sessions/{session_id}"
+    entered, release = Event(), Event()
+    original = CNTAnalyzer.preprocess
+
+    def paused(self, *args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(CNTAnalyzer, "preprocess", paused)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, f"{url}/preprocess", json={})
+        try:
+            assert entered.wait(5)
+            assert client.get("/health").status_code == 200
+            assert client.get("/api/v1/config").status_code == 200
+            for response in [
+                client.post(f"{url}/analyze", json={}),
+                client.post(f"{url}/preprocess", json={}),
+                client.post("/api/v1/sessions", files={"file": ("upload.jpg", payload, "image/jpeg")}),
+            ]:
+                assert response.status_code == 503
+                assert int(response.headers["retry-after"]) > 0
+        finally:
+            release.set()
+        assert pending.result().status_code == 200
+    assert client.post(f"{url}/preprocess", json={"roi_name": "missing"}).status_code == 404
+    assert client.post(f"{url}/preprocess", json={}).status_code == 200
 
 
 def test_auto_roi_name_after_deleting_a_region(client: TestClient):

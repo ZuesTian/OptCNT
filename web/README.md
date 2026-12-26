@@ -29,3 +29,9 @@ python -m uvicorn src.webapp.app:app --host 127.0.0.1 --port 8000
 - 原图通过 HTTP(S) 上传到分析服务器；单图保存在内存会话中，批量任务使用受限临时目录。
 - 默认单图会话 30 分钟过期。可用 `OPTCNT_SESSION_TTL_SECONDS`、`OPTCNT_MAX_UPLOAD_MB`、`OPTCNT_MAX_SESSIONS`、`OPTCNT_JOB_WORKERS` 等环境变量限制资源。
 - 生产环境应使用 HTTPS、反向代理和访问控制，并根据机器内存限制上传大小、会话数及批量并发。
+- `OPTCNT_MAX_IMAGE_PIXELS` 控制单张图像像素上限，适用于单图和批量入口。实际配置在 `/api/v1/config` 的 `max_image_pixels` 中返回。应同时评估原始数组、增强图、预处理和检测中间数组的内存占用。
+- 云端单图上限为 16,777,216 像素。单进程全部活跃会话合计上限为 33,554,432 像素，由 `OPTCNT_MAX_SESSION_PIXELS` 控制。容量满或另一个前台重型请求正在执行时返回 503，请按 `Retry-After` 等待。已存在的会话保留到主动释放或过期。后台对比任务单独限流，仍可能与前台同时运行。
+- 界面从服务端返回的原图尺寸及 ROI 原点计算标尺坐标。旧版界面在服务器缩放预览或裁剪二值图时可能误用预览像素。若曾在此类图上手工标定或框选，建议用原图重新确认。
+- 请使用分析响应返回的版本化预览、测量和导出链接。收到 409 时，重新读取当前会话的结果，核实参数后再导出。
+
+可在项目根目录运行 `python -m pytest tests/test_webapp_api.py`。安装 Playwright 和 Chromium 后，可运行 `python tests/browser_coordinates.py`，用合成预览检查缩放和 ROI 坐标转换。
