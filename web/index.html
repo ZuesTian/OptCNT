@@ -14,6 +14,7 @@
     <script src="theme.js?v=20261125"></script>
     <link rel="stylesheet" href="styles.css?v=20261227-ui2" />
     <link rel="stylesheet" href="theme.css?v=20261227-ui2" />
+    <link rel="stylesheet" href="review.css?v=20261227-r1" />
     <script defer src="usage-client.js?v=20261125-usage1"></script>
 </head>
   <body>
@@ -97,7 +98,10 @@
                       <span class="eyebrow">OPTICAL MICROSCOPY</span>
                       <strong>导入光学显微图像</strong>
                       <p>拖放图像到画布，或按 <kbd>Ctrl</kbd> + <kbd>V</kbd> 粘贴</p>
-                      <button id="chooseImage" type="button" class="viewer-open-button"><svg aria-hidden="true"><use href="#upload"/></svg>选择图像</button>
+                      <div class="opt-open-actions">
+                        <button id="chooseImage" type="button" class="viewer-open-button"><svg aria-hidden="true"><use href="#upload"/></svg>选择图像</button>
+                        <button id="opticalDemo" type="button" class="viewer-open-button">试用取向示例</button>
+                      </div>
                       <small id="uploadLimitText">PNG / JPEG / TIFF / BMP / WebP · 最大 25 MB</small>
                     </div>
                   </div>
@@ -234,6 +238,7 @@
 
             <div class="dashboard-tabs" role="group" aria-label="结果详情">
               <button class="active" type="button" data-result-tab="overview">结果总览</button>
+              <button type="button" data-result-tab="orientation">取向与复核</button>
               <button type="button" data-result-tab="measurements">逐 CNT 数据 <span id="measurementCountBadge">0</span></button>
               <button type="button" data-result-tab="spatial">空间统计</button>
               <button type="button" data-result-tab="framework">四维框架</button>
@@ -247,6 +252,39 @@
                 <article class="dashboard-card chart-card"><header><div><span>MORPHOLOGY</span><h3>长度与宽度关系</h3></div><small>逐 CNT</small></header><canvas id="morphologyChart"></canvas></article>
               </div>
               <article class="dashboard-card insight-card"><header><div><span>INTERPRETATION</span><h3>结果解读</h3></div></header><ul id="resultInsights"></ul></article>
+            </section>
+
+            <section class="result-tab-panel" data-result-panel="orientation" aria-label="取向与复核">
+              <div class="opt-filter dashboard-card">
+                <label>复核范围<select id="opticalCohort"><option value="all">全部检测对象</option><option value="interior">仅不触边对象</option></select></label>
+                <label>取向权重<select id="opticalWeight"><option value="by_object">每个对象等权</option><option value="by_length">按测得长度加权</option></select></label>
+                <label>标尺扰动 ±%<input id="opticalError" type="number" min="0" max="30" step="any" value="5" /></label>
+                <button id="exportOpticalReview" type="button" class="secondary-button">复核 CSV</button>
+              </div>
+              <p id="opticalWarnings" class="opt-warnings" role="status" hidden></p>
+              <div class="opt-views">
+                <article class="dashboard-card opt-card">
+                  <header><div><span>ORIENTATION</span><h3>骨架主轴取向</h3></div><small id="axisCount"></small></header>
+                  <div class="opt-metrics" id="axisMetrics"></div>
+                  <svg id="opticalRose" viewBox="0 0 340 300" role="img" aria-label="二维轴向玫瑰图"></svg>
+                  <p id="roseLegend"></p>
+                  <details><summary>查看 18 个角度区间</summary><div class="table-scroll"><table><thead><tr><th>方向区间</th><th>对象占比</th><th>长度占比</th></tr></thead><tbody id="roseTable"></tbody></table></div></details>
+                </article>
+                <article class="dashboard-card opt-card">
+                  <header><div><span>FIELD REVIEW</span><h3>边界与尺寸复核</h3></div><small id="edgeCount"></small></header>
+                  <p id="reviewScale"></p>
+                  <div class="table-scroll"><table><thead><tr><th>对象指标 / μm</th><th>n</th><th>P10</th><th>中位数</th><th>P90</th></tr></thead><tbody id="opticalSizes"></tbody></table></div>
+                  <h4>中位数的 95% 条件区间</h4><div id="opticalIntervals"></div>
+                  <p>同一视野内按对象有放回抽样 500 次，取 2.5% 和 97.5% 分位数。仅在 10–5,000 个有效对象时报告，不包含视野间差异与标定误差。</p>
+                  <h4>标尺敏感性 · 固定检测集</h4><div id="opticalSensitivity"></div>
+                  <p>按每像素物理长度的相对变化换算中位数。此处不重新分割或筛选，扰动范围由你指定，不能当作置信区间。</p>
+                  <details><summary>口径与使用限制</summary>
+                    <p>轮廓触及全图或当前 ROI 的矩形边界时，标记为可能截断。切换复核范围只影响本页，原始测量及四维评分不变。</p>
+                    <p>对保留的骨架像素做主成分分析。少于 5 点或特征值差与和之比小于 0.5 时不参与取向统计。方向从原图向右顺时针计，周期 180°。R₂ = |Σw exp(2iθ)| / Σw，接近 1 表示方向集中。R₂ 低于 0.05 不报主方向，正交双峰也可能抵消。有效样本数为 (Σw)² / Σw²。</p>
+                    <p>宽度指标取每个对象的中位宽度。光学图像中的交叠和束化会影响骨架与表观尺寸。单个检测对象不能据此认定为独立碳管。</p>
+                  </details>
+                </article>
+              </div>
             </section>
 
             <section class="result-tab-panel" data-result-panel="measurements">
@@ -365,6 +403,7 @@
         </section>
     </main>
     <div id="toastRegion" class="toast-region" aria-live="polite"></div>
-    <script src="app.js?v=20261227-ui2" defer></script>
+    <script src="review.js?v=20261227-r1" defer></script>
+    <script src="app.js?v=20261227-r1" defer></script>
   </body>
 </html>

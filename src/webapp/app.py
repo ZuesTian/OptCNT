@@ -35,6 +35,7 @@ from ..core.workflow import (
     run_analysis,
 )
 from .jobs import ENGINE_VERSION, ComparisonJobStore, QueueFullError
+from .optical_review import optical_review
 from .serialization import (
     analysis_csv_bytes,
     analysis_json_bytes,
@@ -46,7 +47,7 @@ from .serialization import (
 )
 from .sessions import AnalysisSession, SessionCapacityError, SessionStore
 
-APP_VERSION = "2026.11.25"
+APP_VERSION = "2026.12.27"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_WEB_DIR = PROJECT_ROOT / "web"
 PREVIEW_JPEG_QUALITY = 82
@@ -448,6 +449,9 @@ def create_app(*, web_dir: Optional[Path] = None) -> FastAPI:
                 preprocess=request.preprocess.settings(),
                 detection=request.detection.settings(),
                 roi=roi,
+            )
+            result["optical_review"], result["_optical_axes"] = optical_review(
+                result, session.analyzer.original_image.shape
             )
             session.invalidate_views()
             session.last_result = result

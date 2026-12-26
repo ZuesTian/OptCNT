@@ -58,7 +58,7 @@ def test_original_jpeg_is_served_without_png_reencoding(client: TestClient):
 def test_health_describes_full_shared_engine(client: TestClient):
     response = client.get("/api/v1/health")
     assert response.status_code == 200
-    assert response.json()["version"] == "2026.11.25"
+    assert response.json()["version"] == "2026.12.27"
     assert response.json()["engine_version"] == "optcnt-comparison-2026.11.05"
     assert response.json()["analysis_engine"] == "CNTAnalyzer"
     assert response.json()["queue_backend"] == "sqlite-lease"
@@ -146,6 +146,9 @@ def test_session_supports_scale_roi_preprocess_and_exports(client: TestClient):
     assert analysis_response.status_code == 200, analysis_response.text
     result = analysis_response.json()
     assert result["analysis_roi"]["name"] == "复核区"
+    assert result["optical_review"]["bounds_px"] == [120, 90, 320, 240]
+    assert result["optical_review"]["all"]["n"] == result["measurement_count"]
+    assert "measurements" not in result
     assert "core_metrics" in result
     assert "evaluation_framework" in result
     assert "measurement_count" in result
@@ -159,6 +162,8 @@ def test_session_supports_scale_roi_preprocess_and_exports(client: TestClient):
     measurements_response = client.get(result["measurements_url"])
     assert measurements_response.status_code == 200, measurements_response.text
     assert len(measurements_response.json()["measurements"]) == result["measurement_count"]
+    for item in measurements_response.json()["measurements"]:
+        assert {"axis_deg", "axis_reason", "edge_contact", "skeleton_pixels"} <= item.keys()
 
     particle_view = client.get(result["image_urls"]["particles"])
     assert particle_view.status_code == 200, particle_view.text

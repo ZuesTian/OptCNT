@@ -116,16 +116,20 @@ def public_analysis_result(result: dict, *, include_measurements: bool = True) -
         "preprocess_settings": json_safe(result.get("preprocess_settings") or {}),
         "detection_settings": json_safe(result.get("detection_settings") or {}),
     }
+    if "optical_review" in result:
+        payload["optical_review"] = result["optical_review"]
     if include_measurements:
-        payload["measurements"] = [measurement_dict(item) for item in result.get("measurements") or []]
+        payload.update(public_measurements(result))
     return payload
 
 
 def public_measurements(result: dict) -> dict:
     """Per-CNT detail page payload, fetched lazily by the browser."""
+    axes = result.get("_optical_axes", {})
     return {
         "measurement_count": int(len(result.get("measurements") or [])),
-        "measurements": [measurement_dict(item) for item in result.get("measurements") or []],
+        "measurements": [dict(measurement_dict(item), **axes.get(item.id, {}))
+                         for item in result.get("measurements") or []],
     }
 
 
@@ -140,8 +144,11 @@ def analysis_json_bytes(result: dict) -> bytes:
 def analysis_csv_bytes(result: dict) -> bytes:
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer)
-    writer.writerow(["ID", "长度(μm)", "宽度均值(μm)", "宽度中位数(μm)", "宽度IQR(μm)", "长宽比"])
+    axes = result.get("_optical_axes", {})
+    writer.writerow(["ID", "长度(μm)", "宽度均值(μm)", "宽度中位数(μm)", "宽度IQR(μm)", "长宽比",
+                     "主轴角度(°)", "轴向异性", "骨架像素数", "触及边界", "方向状态"])
     for measurement in result.get("measurements") or []:
+        axis = axes.get(measurement.id, {})
         writer.writerow([
             int(measurement.id),
             f"{float(measurement.length_um):.4f}",
@@ -149,6 +156,9 @@ def analysis_csv_bytes(result: dict) -> bytes:
             _csv_number(measurement.width_median_um),
             _csv_number(measurement.width_iqr_um),
             _csv_number(measurement.slenderness),
+            _csv_number(axis.get("axis_deg")),
+            _csv_number(axis.get("axis_anisotropy")),
+            axis.get("skeleton_pixels"), axis.get("edge_contact"), axis.get("axis_reason"),
         ])
     particles = result.get("particle_measurements") or []
     if particles:
@@ -219,10 +229,17 @@ def analysis_report_bytes(result: dict) -> bytes:
         f"  C 长管: {float((framework.get('long_cnt') or {}).get('score', 0.0)):.2f}",
         f"  D 团聚: {float((framework.get('agglomeration') or {}).get('score', 0.0)):.2f}",
         f"  混合得分: {float(framework.get('hybrid_score', 0.0)):.2f}",
-        "",
-        "详细测量",
-        "ID\t长度(μm)\t宽度均值(μm)\t宽度中位数(μm)\t长宽比",
     ]
+    review = result.get("optical_review")
+    if review:
+        lines.extend(["", "取向与边界复核"])
+        for label, group in (("全体", review["all"]), ("不触边", review["interior"])):
+            lines.append(f"{label}对象 {group['n']} 个，方向有效 {group['axis_n']} 个，"
+                         f"等权二维取向因子 {_text_number(group['by_object']['factor'])}，"
+                         f"长度加权因子 {_text_number(group['by_length']['factor'])}")
+        for warning in review["warnings"]:
+            lines.append("复核提示：" + warning)
+    lines.extend(["", "详细测量", "ID\t长度(μm)\t宽度均值(μm)\t宽度中位数(μm)\t长宽比"])
     for item in result.get("measurements") or []:
         lines.append(
             f"{item.id}\t{item.length_um:.4f}\t{_text_number(item.width_mean_um)}\t"

@@ -14,6 +14,7 @@ const state = {
   result: null,
   suggestion: null,
   pendingScaleLine: null,
+  scaleDirty: false,
   drawMode: null,
   drawStart: null,
   drawCurrent: null,
@@ -323,6 +324,7 @@ function setViewerBusy(visible, title = "正在分析", detail = "请稍候") {
   enableView("enhanced", !disabled);
   els.replaceImageButton.disabled = visible;
   els.chooseImage.disabled = visible;
+  $("#opticalDemo").disabled = visible;
   els.viewerBusy.classList.toggle("hidden", !visible);
   els.viewerBusyTitle.textContent = title;
   els.viewerBusyDetail.textContent = detail;
@@ -398,6 +400,7 @@ async function uploadSingleImage(file) {
     enableView("particles", false);
     await loadView("original", { fit: true });
     showToast("图像已载入，比例尺与参数建议已生成。", "success");
+    return response;
   } catch (error) {
     resetSingleWorkspace();
     showToast(`图像载入失败：${error.message}`, "error", 7000);
@@ -452,6 +455,8 @@ function resetSingleWorkspace() {
 }
 
 function applyScaleStatus(status) {
+  state.scaleDirty = false;
+  if (state.session) state.session.scale_status = status;
   const source = status?.source || "unset";
   const confidence = status?.confidence || "low";
   const applied = ["auto_detected", "manual", "batch_manual"].includes(source);
@@ -468,11 +473,22 @@ function applyScaleStatus(status) {
   const px = Number(status?.pixels);
   const um = Number(status?.micrometers);
   const ratio = Number(status?.um_per_pixel);
-  els.scaleStatusDetail.textContent = Number.isFinite(px) && Number.isFinite(um)
+  els.scaleStatusDetail.textContent = Number.isFinite(px) && px > 0 && Number.isFinite(um) && um > 0
     ? `${px.toFixed(1)} px = ${um.toFixed(3)} μm · ${ratio.toFixed(6)} μm/px${status.exclusion_enabled ? " · 已排除标尺区域" : ""}`
     : `当前临时比例 ${Number.isFinite(ratio) ? ratio.toFixed(6) : "0.100000"} μm/px，建议画线确认。`;
-  if (Number.isFinite(px) && px > 0) els.scalePixelsInput.value = px.toFixed(2);
+  els.scalePixelsInput.value = Number.isFinite(px) && px > 0 ? px.toFixed(2) : "";
   if (Number.isFinite(um) && um > 0) els.scaleUmInput.value = um.toFixed(3).replace(/\.0+$/, "");
+}
+
+function scaleDraftChanged() {
+  if (!state.session || state.viewerBusy) return;
+  state.scaleDirty = true;
+  invalidateAnalysis();
+  els.scaleStatusCard.classList.remove("success");
+  els.scaleStatusCard.classList.add("warning");
+  els.scaleStatusTitle.textContent = "有未应用的标定";
+  els.scaleConfidenceBadge.textContent = "待应用";
+  els.scaleStatusDetail.textContent = "请点击应用比例尺，再执行完整检测。";
 }
 
 async function applyScale() {
@@ -504,6 +520,7 @@ async function applyScale() {
     drawInteractionOverlay();
     await loadView("original");
     showToast("比例尺已应用，已有测量将在下次检测中按新尺度重算。", "success");
+    return true;
   } catch (error) {
     showToast(`比例尺应用失败：${error.message}`, "error");
   } finally {
@@ -730,6 +747,11 @@ function scheduleLivePreview() {
 
 async function runFullAnalysis() {
   if (!state.session || state.viewerBusy) return;
+  if (state.scaleDirty) {
+    switchDrawer("calibration");
+    showToast("标定已修改，请先应用比例尺。", "error");
+    return;
+  }
   let payload;
   try {
     payload = validateParameters();
@@ -1048,6 +1070,7 @@ function onCanvasPointerUp(event) {
     if (pixels >= 2) {
       state.pendingScaleLine = { start, end };
       els.scalePixelsInput.value = pixels.toFixed(2);
+      scaleDraftChanged();
       switchDrawer("calibration");
       showToast("比例尺线段已测量，请填写对应微米数并应用。", "info");
     }
@@ -1109,6 +1132,7 @@ function renderResults(result) {
   renderInsights(result);
   renderParticles(result.particle_measurements || []);
   renderSpatialStats(spatial);
+  opticalReview.render();
   renderFramework(framework);
   renderMeasurementTable();
   renderResultCharts();
@@ -1614,6 +1638,12 @@ function renderComparisonCharts() {
 function bindEvents() {
   $$('[data-page]').forEach((button) => button.addEventListener("click", () => switchPage(button.dataset.page)));
   els.chooseImage.addEventListener("click", () => els.singleImageInput.click());
+  els.scalePixelsInput.addEventListener("input", () => {
+    state.pendingScaleLine = null;
+    drawInteractionOverlay();
+    scaleDraftChanged();
+  });
+  els.scaleUmInput.addEventListener("input", scaleDraftChanged);
   els.singleImageInput.addEventListener("change", () => uploadSingleImage(els.singleImageInput.files[0]));
   els.replaceImageButton.addEventListener("click", () => els.singleImageInput.click());
   ["dragenter", "dragover"].forEach((name) => els.singleDropZone.addEventListener(name, (event) => {
